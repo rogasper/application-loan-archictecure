@@ -1,0 +1,12 @@
+# Sumber soal — tidak di-commit (hanya referensi lokal)
+input/fsd/sources/
+fsd/sources/
+*.pdf
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.log
+
+# Tools internal (tidak perlu di-push)
+.agents/

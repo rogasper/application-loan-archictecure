@@ -1,0 +1,1612 @@
+openapi: 3.0.3
+info:
+  title: Aplikasi Pinjaman Online PT. XYZ - API
+  description: |
+    Kontrak REST untuk aplikasi pinjaman online PT. XYZ — menggabungkan semua endpoint
+    dari 04_spec_api.md (Tugas 3 Detail Design API). Base URL `https://api.xyz-fintech.co.id/api/v1`.
+    Konvensi: JWT 15 menit + refresh token rotating 30 hari, response envelope `{data}` / `{data, meta}`,
+    JSON camelCase ↔ DB snake_case, ISO 8601 UTC, pagination `page/perPage/sortBy/sortOrder`,
+    idempotency via `Idempotency-Key` pada endpoint uang & webhook.
+  version: 1.0.0
+  contact:
+    name: PT. XYZ Fintech - Solution Analyst
+servers:
+  - url: https://api.xyz-fintech.co.id/api/v1
+    description: Production
+  - url: https://stg-api.xyz-fintech.co.id/api/v1
+    description: Staging
+tags:
+  - name: Done
+    description: Endpoint siap / sudah didesain (Ready)
+  - name: In Develop
+    description: Endpoint masih dalam pengembangan
+  - name: Auth
+    description: Autentikasi & sesi
+  - name: KYC
+    description: Registrasi & verifikasi KYC
+  - name: Lending
+    description: Pengajuan & manajemen pinjaman
+  - name: Payment
+    description: Pembayaran, VA & webhook
+  - name: Admin
+    description: Backoffice — KYC & underwriting
+
+security:
+  - bearerAuth: []
+
+paths:
+  /registrations:
+    post:
+      operationId: createRegistration
+      summary: Registrasi user + data diri + dokumen KYC
+      description: |
+        Mendaftarkan user baru beserta data diri dan metadata dokumen KYC (US1).
+        Validasi unik email/NIK → verifikasi storage_path ada di bucket → hash Argon2id & enkripsi NIK/telepon AES-256-GCM → INSERT users + user_documents dalam transaksi → publish event user.registered.
+        Rate limit 10/menit per IP. Idempotent via header Idempotency-Key (re-submit key sama → return hasil pertama). PII tidak dikembalikan utuh.
+      tags: [KYC, Done]
+      x-status: done
+      x-phase: MVP
+      security: []
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: Kunci idempotency untuk mencegah duplikasi registrasi saat retry
+          schema:
+            type: string
+            format: uuid
+            example: 550e8400-e29b-41d4-a716-446655440000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegistrationRequest'
+            examples:
+              success:
+                value:
+                  fullName: Budi Santoso
+                  nik: "3201234567890001"
+                  birthDate: "1995-05-17"
+                  address: "Jl. Merdeka No. 10, Bandung"
+                  occupation: Karyawan Swasta
+                  monthlyIncome: 7500000
+                  email: budi@example.com
+                  phoneNumber: "+6281234567890"
+                  password: Str0ng!Pass
+                  documents:
+                    - type: KTP
+                      storagePath: kyc/2026/08/uuid-ktp.jpg
+                    - type: SELFIE
+                      storagePath: kyc/2026/08/uuid-selfie.jpg
+      responses:
+        '201':
+          description: Registrasi berhasil — KYC PENDING
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      userId:
+                        type: string
+                        format: uuid
+                      status:
+                        type: string
+                        example: PENDING
+                      nextStep:
+                        type: string
+                        example: WAITING_VERIFICATION
+                example:
+                  data:
+                    userId: 9f1c2a34-1234-4a5b-9cde-000000000001
+                    status: PENDING
+                    nextStep: WAITING_VERIFICATION
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '409':
+          description: Email atau NIK sudah terdaftar
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                emailExists:
+                  value:
+                    error:
+                      code: CONFLICT_EMAIL_EXISTS
+                      message: "Email 'budi@example.com' is already registered"
+                      traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+                      timestamp: "2026-08-22T08:30:00Z"
+        '429':
+          $ref: '#/components/responses/RateLimitError'
+
+  /uploads/presign:
+    post:
+      operationId: createPresignedUploadUrl
+      summary: Minta presigned URL upload KYC
+      description: |
+        Memberi presigned URL upload langsung ke object storage privat (US1).
+        Validasi tipe/ukuran → generate path kyc/{yyyy}/{mm}/{uuid}-{type} → return presigned PUT URL TTL 5 menit.
+        Foto tidak pernah menyentuh API server; bucket privat tanpa akses publik.
+      tags: [KYC, Done]
+      x-status: done
+      x-phase: MVP
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [documentType, contentType, sizeBytes]
+              properties:
+                documentType:
+                  type: string
+                  enum: [KTP, SELFIE]
+                  example: KTP
+                contentType:
+                  type: string
+                  enum: [image/jpeg, image/png, image/webp]
+                  example: image/jpeg
+                sizeBytes:
+                  type: integer
+                  description: Ukuran file dalam bytes, maks 5 MB
+                  maximum: 5242880
+                  example: 2048000
+      responses:
+        '201':
+          description: Presigned URL berhasil dibuat
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      uploadUrl:
+                        type: string
+                        format: uri
+                        example: https://bucket.s3.ap-southeast-1.amazonaws.com/kyc/2026/08/uuid-KTP.jpg?sig=xxx
+                      storagePath:
+                        type: string
+                        example: kyc/2026/08/uuid-KTP.jpg
+                      expiresAt:
+                        type: string
+                        format: date-time
+                        example: "2026-08-22T08:35:00Z"
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /auth/login:
+    post:
+      operationId: loginWithPassword
+      summary: Login dengan password
+      description: |
+        Login dengan email/telepon + password (US2). Verifikasi kredensial → access + refresh token.
+        Rate limit per akun+IP, counter gagal di Redis. Gagal ≥5× → lockout 15 menit (RATE_LIMIT_ACCOUNT_LOCKED).
+        Sukses → issue access JWT 15 menit + refresh token rotating (hash disimpan di DB) + audit_logs LOGIN_SUCCESS/FAILED.
+        Pesan gagal generik — tidak membocorkan field mana yang salah.
+      tags: [Auth, Done]
+      x-status: done
+      x-phase: MVP
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identifier, password]
+              properties:
+                identifier:
+                  type: string
+                  description: Email atau nomor telepon
+                  example: budi@example.com
+                password:
+                  type: string
+                  format: password
+                  example: Str0ng!Pass
+      responses:
+        '200':
+          description: Login berhasil
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      accessToken:
+                        type: string
+                        example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+                      refreshToken:
+                        type: string
+                        example: d9f8a1b2c3d4e5f6...
+                      expiresIn:
+                        type: integer
+                        description: Durasi access token dalam detik
+                        example: 900
+                      user:
+                        $ref: '#/components/schemas/UserBrief'
+                      biometricAvailable:
+                        type: boolean
+                        example: true
+        '401':
+          description: Kredensial tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: AUTH_INVALID_CREDENTIALS
+                  message: Email atau password salah
+                  traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+                  timestamp: "2026-08-22T08:30:00Z"
+        '429':
+          $ref: '#/components/responses/RateLimitError'
+
+  /auth/biometric-challenge:
+    post:
+      operationId: loginWithBiometric
+      summary: Login via biometric device-bound
+      description: |
+        Login via biometric device-bound (US2). Verifikasi signature challenge terhadap public_key perangkat.
+        Flow: client ambil nonce (challenge), OS biometric unlock private key → sign(nonce), server verifikasi signature dengan user_devices.public_key.
+        Valid → issue token pair; invalid ×3 → fallback password (AUTH_BIOMETRIC_INVALID). Biometric hanya membuka kredensial lokal; otorisasi server-side tetap token-based.
+      tags: [Auth, Done]
+      x-status: done
+      x-phase: MVP
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deviceId, challenge, signature]
+              properties:
+                deviceId:
+                  type: string
+                  description: Fingerprint unik perangkat
+                  example: fp-a1b2c3
+                challenge:
+                  type: string
+                  description: Nonce yang di-sign
+                  example: nonce-xyz-123456
+                signature:
+                  type: string
+                  description: Signature base64 dari challenge via private key device
+                  example: base64Signature...
+      responses:
+        '200':
+          description: Biometric valid — token pair diterbitkan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      accessToken:
+                        type: string
+                        example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+                      refreshToken:
+                        type: string
+                        example: d9f8a1b2c3d4e5f6...
+                      expiresIn:
+                        type: integer
+                        example: 900
+                      user:
+                        $ref: '#/components/schemas/UserBrief'
+        '401':
+          description: Biometric signature tidak valid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: AUTH_BIOMETRIC_INVALID
+                  message: Biometric signature tidak valid
+                  traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+                  timestamp: "2026-08-22T08:30:00Z"
+
+  /auth/refresh:
+    post:
+      operationId: refreshAccessToken
+      summary: Rotasi refresh token
+      description: |
+        Perpanjang access token via refresh token rotating. Reuse detection aktif — jika refresh token yang sudah dipakai dikirim lagi → revoke semua sesi (keamanan). Mengembalikan accessToken baru + refreshToken baru.
+      tags: [Auth, Done]
+      x-status: done
+      x-phase: MVP
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken:
+                  type: string
+                  example: d9f8a1b2c3d4e5f6...
+      responses:
+        '200':
+          description: Token berhasil dirotasi
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      accessToken:
+                        type: string
+                        example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
+                      refreshToken:
+                        type: string
+                        example: newRefreshToken...
+                      expiresIn:
+                        type: integer
+                        example: 900
+        '401':
+          description: Refresh token tidak valid atau sudah reuse
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: AUTH_REFRESH_TOKEN_INVALID
+                  message: Refresh token tidak valid atau sudah digunakan
+                  traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+                  timestamp: "2026-08-22T08:30:00Z"
+
+  /me:
+    get:
+      operationId: getMyProfile
+      summary: Profil + limit + ringkasan hutang
+      description: |
+        Data profil, limit, ringkasan hutang untuk Dashboard (US3, US4).
+        Aggregate: availableLimit, pinjaman aktif (jika ada) + angsuran berikutnya (due date terdekat yang UNPAID — ORDER BY due_date ASC LIMIT 1), sisa hutang total.
+        Masking telepon/NIK. canApplyLoan=false ketika ada pinjaman aktif/pending atau KYC belum verified (guard US7 server-side, bukan hanya UI).
+      tags: [KYC, Lending, Done]
+      x-status: done
+      x-phase: MVP
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Profil berhasil diambil
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/MyProfile'
+              example:
+                data:
+                  id: 9f1c2a34-1234-4a5b-9cde-000000000001
+                  fullName: Budi Santoso
+                  email: budi@example.com
+                  phoneNumber: "+62 812***7890"
+                  kycStatus: VERIFIED
+                  availableLimit: 4000000
+                  maxLoanAmount: 12000000
+                  activeLoan:
+                    loanId: 77aa0000-0000-4000-a000-000000000001
+                    outstandingAmount: 6500000
+                    nextInstallment:
+                      installmentId: 88bb0000-0000-4000-a000-000000000001
+                      no: 2
+                      dueDate: "2026-09-05"
+                      amount: 1080000
+                      status: UNPAID
+                  canApplyLoan: false
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /kyc/status:
+    get:
+      operationId: getKycStatus
+      summary: Polling status verifikasi KYC
+      description: |
+        Polling status verifikasi KYC layar SCR-06 (US1). Polling interval disarankan 30 detik; alternatif push notification.
+        Mengembalikan status global (PENDING/VERIFIED/REJECTED) dan per-dokumen beserta reason jika REJECTED.
+      tags: [KYC, Done]
+      x-status: done
+      x-phase: MVP
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Status KYC
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      status:
+                        type: string
+                        enum: [PENDING, VERIFIED, REJECTED]
+                        example: REJECTED
+                      documents:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            type:
+                              type: string
+                              enum: [KTP, SELFIE]
+                            status:
+                              type: string
+                              enum: [PENDING, APPROVED, REJECTED]
+                            reason:
+                              type: string
+                              nullable: true
+                              example: Foto tidak terlihat jelas
+              example:
+                data:
+                  status: REJECTED
+                  documents:
+                    - type: KTP
+                      status: REJECTED
+                      reason: Foto tidak terlihat jelas
+                    - type: SELFIE
+                      status: APPROVED
+                      reason: null
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /loans:
+    get:
+      operationId: listLoans
+      summary: Riwayat pinjaman user
+      description: |
+        Riwayat semua pinjaman user (US3). Selalu scoped ke pemilik token (ownership check).
+        Mendukung pagination standar (page/perPage/sortBy/sortOrder) dan filter status.
+      tags: [Lending, Done]
+      x-status: done
+      x-phase: MVP
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PerPageParam'
+        - $ref: '#/components/parameters/SortByParam'
+        - $ref: '#/components/parameters/SortOrderParam'
+        - in: query
+          name: filter[status]
+          required: false
+          description: Filter status pinjaman
+          schema:
+            type: string
+            enum: [PENDING_REVIEW, APPROVED, REJECTED, DISBURSED, ACTIVE, OVERDUE, CLOSED, FAILED_DISBURSEMENT, MACET]
+          example: ACTIVE
+      responses:
+        '200':
+          description: Daftar pinjaman
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/LoanSummary'
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+              example:
+                data:
+                  - id: 77aa0000-0000-4000-a000-000000000001
+                    loanNumber: LN-20260801-00042
+                    principalAmount: 6000000
+                    tenorMonths: 6
+                    status: ACTIVE
+                    outstandingAmount: 4300000
+                    createdAt: "2026-08-01T03:00:00Z"
+                meta:
+                  page: 1
+                  perPage: 20
+                  totalPages: 1
+                  totalItems: 1
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+    post:
+      operationId: createLoan
+      summary: Ajukan pinjaman baru
+      description: |
+        Mengajukan pinjaman baru (US4) dengan guard US7. Validasi eligibility → scoring → auto/manual decision → generate installment schedule.
+        Flow: JWT valid + kyc_status=VERIFIED (else 403) → guard tidak ada loan aktif (else 422 BUSINESS_ACTIVE_LOAN_EXISTS) → validasi amount ≤ min(availableLimit, 12jt) → validasi tenor ∈ {3,6,12} → transaksi INSERT loan PENDING_REVIEW + snapshot rate/denda + generate loan_installments → scoring engine → skor ≥ threshold: APPROVED (AUTO) + enqueue notif + job disbursement; skor rendah: tetap PENDING_REVIEW untuk underwriter.
+        202 karena proses keputusan bisa async; idempotency-key mencegah dobel submit dari retry mobile.
+      tags: [Lending, Done]
+      x-status: done
+      x-phase: MVP
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          description: Wajib untuk mencegah double submit
+          schema:
+            type: string
+            format: uuid
+            example: 550e8400-e29b-41d4-a716-446655440000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount, tenorMonths]
+              properties:
+                amount:
+                  type: number
+                  description: Pokok pinjaman (IDR), ≤ min(availableLimit, 12000000)
+                  minimum: 500000
+                  maximum: 12000000
+                  example: 5000000
+                tenorMonths:
+                  type: integer
+                  enum: [3, 6, 12]
+                  example: 6
+                purpose:
+                  type: string
+                  description: Tujuan pinjaman
+                  maxLength: 255
+                  example: Modal usaha
+      responses:
+        '202':
+          description: Pengajuan diterima — keputusan bisa AUTO atau PENDING_REVIEW
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                        format: uuid
+                      status:
+                        type: string
+                        enum: [PENDING_REVIEW, APPROVED, REJECTED]
+                        example: APPROVED
+                      decisionType:
+                        type: string
+                        enum: [AUTO, MANUAL]
+                        example: AUTO
+                      principalAmount:
+                        type: number
+                        example: 5000000
+                      tenorMonths:
+                        type: integer
+                        example: 6
+                      monthlyInterestRate:
+                        type: number
+                        example: 0.02
+                      installmentPreview:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/InstallmentPreview'
+              example:
+                data:
+                  id: 77cc0000-0000-4000-a000-000000000001
+                  status: APPROVED
+                  decisionType: AUTO
+                  principalAmount: 5000000
+                  tenorMonths: 6
+                  monthlyInterestRate: 0.02
+                  installmentPreview:
+                    - no: 1
+                      dueDate: "2026-09-22"
+                      totalAmount: 933333
+                    - no: 2
+                      dueDate: "2026-10-22"
+                      totalAmount: 933333
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          description: KYC belum verified
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: BUSINESS_KYC_NOT_VERIFIED
+                  message: Verifikasi identitas belum selesai
+                  traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+                  timestamp: "2026-08-22T08:30:00Z"
+        '422':
+          description: Guard bisnis gagal
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              examples:
+                activeLoan:
+                  value:
+                    error:
+                      code: BUSINESS_ACTIVE_LOAN_EXISTS
+                      message: Anda masih memiliki pinjaman yang belum lunas
+                      traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+                      timestamp: "2026-08-22T08:30:00Z"
+                amountExceeds:
+                  value:
+                    error:
+                      code: BUSINESS_AMOUNT_EXCEEDS_LIMIT
+                      message: Jumlah melebihi limit tersedia Rp 4000000
+                      traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+                      timestamp: "2026-08-22T08:30:00Z"
+                invalidTenor:
+                  value:
+                    error:
+                      code: BUSINESS_INVALID_TENOR
+                      message: "Tenor harus salah satu dari: 3, 6, 12 bulan"
+                      traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+                      timestamp: "2026-08-22T08:30:00Z"
+
+  /loans/{id}:
+    get:
+      operationId: getLoanDetail
+      summary: Detail pinjaman + jadwal angsuran
+      description: |
+        Detail pinjaman + seluruh jadwal angsuran (US3, US5). Ownership: loan.user_id == sub-JWT → else 404 (bukan 403, anti enumeration).
+        Status OVERDUE ditandai cron harian; fee_amount real-time dari scheduler.
+      tags: [Lending, Done]
+      x-status: done
+      x-phase: MVP
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: ID pinjaman
+          example: 77aa0000-0000-4000-a000-000000000001
+      responses:
+        '200':
+          description: Detail pinjaman
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/LoanDetail'
+              example:
+                data:
+                  id: 77aa0000-0000-4000-a000-000000000001
+                  loanNumber: LN-20260801-00042
+                  principalAmount: 6000000
+                  tenorMonths: 6
+                  monthlyInterestRate: 0.02
+                  lateFeeDailyRate: 0.005
+                  status: ACTIVE
+                  disbursedAt: "2026-08-02T02:15:00Z"
+                  outstandingAmount: 4300000
+                  installments:
+                    - id: 88bb0000-0000-4000-a000-000000000001
+                      no: 1
+                      dueDate: "2026-09-05"
+                      principalAmount: 1000000
+                      interestAmount: 120000
+                      feeAmount: 0
+                      totalAmount: 1120000
+                      paidAmount: 1120000
+                      status: PAID
+                    - id: 88bc0000-0000-4000-a000-000000000002
+                      no: 2
+                      dueDate: "2026-10-05"
+                      principalAmount: 1000000
+                      interestAmount: 120000
+                      feeAmount: 0
+                      totalAmount: 1120000
+                      paidAmount: 0
+                      status: UNPAID
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
+  /loans/{id}/payoff-quote:
+    get:
+      operationId: getPayoffQuote
+      summary: Quote pelunasan dipercepat
+      description: |
+        Varian pelunasan dipercepat (A6) — total sisa pokok + bunga berjalan bulan ini tanpa penalti.
+        Dipanggil dari SCR-15 banner "Lunasi sekarang" → menampilkan payoff quote sebelum konfirmasi.
+        Disebut di 04_spec_api.md §11 Notes sebagai `GET /loans/{id}/payoff-quote`.
+      tags: [Lending, In Develop]
+      x-status: in-develop
+      x-phase: MVP
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+          example: 77aa0000-0000-4000-a000-000000000001
+      responses:
+        '200':
+          description: Quote pelunasan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      loanId:
+                        type: string
+                        format: uuid
+                      payoffAmount:
+                        type: number
+                        description: Total sisa + bunga berjalan
+                        example: 4300000
+                      breakdown:
+                        type: object
+                        properties:
+                          remainingPrincipal:
+                            type: number
+                            example: 4000000
+                          accruedInterest:
+                            type: number
+                            example: 300000
+                          feeAmount:
+                            type: number
+                            example: 0
+                      expiresAt:
+                        type: string
+                        format: date-time
+                        example: "2026-08-22T23:59:59Z"
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '422':
+          description: Loan tidak eligible untuk payoff (mis. sudah CLOSED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+
+  /installments/{id}/payment-instructions:
+    get:
+      operationId: getPaymentInstructions
+      summary: Nomor VA + instruksi bayar angsuran
+      description: |
+        Menampilkan nomor VA + nominal untuk bayar angsuran (SCR-16). Pastikan installment milik user & belum PAID → ambil/buat VA aktif dari provider → cache.
+        Pelunasan dipercepat varian quote tersedia via GET /loans/{id}/payoff-quote.
+      tags: [Payment, Done]
+      x-status: done
+      x-phase: MVP
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: ID installment
+          example: 88bc0000-0000-4000-a000-000000000002
+      responses:
+        '200':
+          description: Instruksi pembayaran VA
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      installmentId:
+                        type: string
+                        format: uuid
+                      amount:
+                        type: number
+                        example: 1120000
+                      dueDate:
+                        type: string
+                        format: date
+                        example: "2026-10-05"
+                      virtualAccounts:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            bank:
+                              type: string
+                              example: BCA
+                            vaNumber:
+                              type: string
+                              example: "8808123456789012"
+                            expiresAt:
+                              type: string
+                              format: date-time
+                              example: "2026-10-06T23:59:59Z"
+              example:
+                data:
+                  installmentId: 88bc0000-0000-4000-a000-000000000002
+                  amount: 1120000
+                  dueDate: "2026-10-05"
+                  virtualAccounts:
+                    - bank: BCA
+                      vaNumber: "8808123456789012"
+                      expiresAt: "2026-10-06T23:59:59Z"
+                    - bank: BNI
+                      vaNumber: "98812345678901"
+                      expiresAt: "2026-10-06T23:59:59Z"
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
+  /webhooks/payments:
+    post:
+      operationId: handlePaymentWebhook
+      summary: Callback bank — pembayaran VA masuk
+      description: |
+        Callback provider bank — pembayaran VA masuk (US3). Auth via HMAC signature header X-Signature (bukan JWT).
+        Flow: verifikasi HMAC signature → else 401, idempotency by externalRef → duplicate di-ACK 200 tanpa efek, transaksi: INSERT payments SUCCESS; update installment paid/status (PARTIAL→PAID); recalc outstanding_amount; transisi loan CLOSED bila lunas semua; reset limit user (A3) → publish payment.received → notif SMS/email.
+        Wajib idempotent — bank melakukan retry hingga ACK; replay protection window 24 jam. Balas 200 cepat (<2s); proses berat async.
+      tags: [Payment, Done]
+      x-status: done
+      x-phase: MVP
+      security:
+        - webhookSignature: []
+      parameters:
+        - in: header
+          name: X-Signature
+          required: true
+          description: HMAC signature dari body (shared secret dengan provider)
+          schema:
+            type: string
+            example: sha256=abc123def456...
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: Opsional — jika tidak ada pakai externalRef sebagai key
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [externalRef, vaNumber, amount, paidAt, channel]
+              properties:
+                externalRef:
+                  type: string
+                  description: Ref unik dari bank/provider — dipakai sebagai idempotency_key
+                  example: PAY-BANK-99182
+                vaNumber:
+                  type: string
+                  example: "8808123456789012"
+                amount:
+                  type: number
+                  example: 1120000
+                paidAt:
+                  type: string
+                  format: date-time
+                  example: "2026-10-04T07:31:00Z"
+                channel:
+                  type: string
+                  example: VA_BCA
+            example:
+              externalRef: PAY-BANK-99182
+              vaNumber: "8808123456789012"
+              amount: 1120000
+              paidAt: "2026-10-04T07:31:00Z"
+              channel: VA_BCA
+      responses:
+        '200':
+          description: Webhook diterima (idempotent ACK)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      received:
+                        type: boolean
+                        example: true
+        '401':
+          description: Signature mismatch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: AUTH_INVALID_TOKEN
+                  message: Signature tidak valid
+                  traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+                  timestamp: "2026-08-22T08:30:00Z"
+        '502':
+          description: Payload tidak bisa dipetakan ke installment/loan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: INTEGRATION_PAYMENT_ERROR
+                  message: VA tidak ditemukan atau nominal tidak cocok
+                  traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+                  timestamp: "2026-08-22T08:30:00Z"
+
+  /admin/kyc/documents/{id}/review:
+    post:
+      operationId: reviewKycDocument
+      summary: Admin approve/reject dokumen KYC
+      description: |
+        Admin approve/reject dokumen KYC (A7). Role ADMIN_KYC.
+        Flow: role check → 403, update user_documents.status/rejection_reason/reviewed_by/reviewed_at → jika semua dokumen APPROVED → users.kyc_status=VERIFIED + hitung limit awal (A3) → jika ada REJECTED → users.kyc_status=REJECTED + reason → audit log + publish event kyc.approved/rejected (notif email).
+      tags: [Admin, Done]
+      x-status: done
+      x-phase: MVP
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: ID dokumen (user_documents.id)
+          example: a1b2c3d4-0000-4000-a000-000000000001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision:
+                  type: string
+                  enum: [APPROVED, REJECTED]
+                  example: APPROVED
+                note:
+                  type: string
+                  description: Catatan reviewer
+                  example: Dokumen jelas dan sesuai
+                reason:
+                  type: string
+                  description: Alasan penolakan (wajib jika REJECTED)
+                  example: Foto tidak terlihat jelas
+      responses:
+        '200':
+          description: Review berhasil
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      documentId:
+                        type: string
+                        format: uuid
+                      status:
+                        type: string
+                        enum: [APPROVED, REJECTED]
+                      userKycStatus:
+                        type: string
+                        enum: [PENDING, VERIFIED, REJECTED]
+              example:
+                data:
+                  documentId: a1b2c3d4-0000-4000-a000-000000000001
+                  status: APPROVED
+                  userKycStatus: VERIFIED
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+
+  /admin/loans/{id}/decision:
+    post:
+      operationId: decideLoan
+      summary: Keputusan manual underwriter (approve/reject)
+      description: |
+        Keputusan manual underwriter atas pengajuan skor-rendah (A1, US5). Role UNDERWRITER.
+        Flow: role check; loan harus PENDING_REVIEW → else 422 BUSINESS_INVALID_STATUS_TRANSITION → set status APPROVED/REJECTED + decision_type=MANUAL, decided_by/at → APPROVED → publish loan.approved (notif US6 + disbursement job); REJECTED → loan.rejected → audit log wajib (regulasi).
+      tags: [Admin, Done]
+      x-status: done
+      x-phase: MVP
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+            format: uuid
+          description: ID pinjaman
+          example: 77cc0000-0000-4000-a000-000000000001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision:
+                  type: string
+                  enum: [APPROVED, REJECTED]
+                  example: APPROVED
+                note:
+                  type: string
+                  example: Pendapatan terverifikasi slip gaji
+      responses:
+        '200':
+          description: Keputusan disimpan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      loanId:
+                        type: string
+                        format: uuid
+                      status:
+                        type: string
+                        enum: [APPROVED, REJECTED]
+              example:
+                data:
+                  loanId: 77cc0000-0000-4000-a000-000000000001
+                  status: APPROVED
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '422':
+          description: Transisi status tidak valid (loan bukan PENDING_REVIEW)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+              example:
+                error:
+                  code: BUSINESS_INVALID_STATUS_TRANSITION
+                  message: Loan sudah diproses sebelumnya
+                  traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+                  timestamp: "2026-08-22T08:30:00Z"
+
+  /admin/loans:
+    get:
+      operationId: listAdminLoans
+      summary: Antrean review underwriter
+      description: |
+        Antrean review underwriter (US5). Role UNDERWRITER / SUPERVISOR.
+        Mendukung filter status (default PENDING_REVIEW) + pagination. Response mencakup skor credit_score + dokumen pendukung (presigned URL read-only 5 menit).
+      tags: [Admin, Done]
+      x-status: done
+      x-phase: MVP
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/PageParam'
+        - $ref: '#/components/parameters/PerPageParam'
+        - $ref: '#/components/parameters/SortByParam'
+        - $ref: '#/components/parameters/SortOrderParam'
+        - in: query
+          name: status
+          required: false
+          description: Filter status — default PENDING_REVIEW
+          schema:
+            type: string
+            enum: [PENDING_REVIEW, APPROVED, REJECTED, DISBURSED, ACTIVE, OVERDUE, CLOSED]
+            default: PENDING_REVIEW
+          example: PENDING_REVIEW
+        - in: query
+          name: search
+          required: false
+          description: Cari loanNumber / nama user
+          schema:
+            type: string
+          example: LN-202608
+      responses:
+        '200':
+          description: Daftar antrean
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                          format: uuid
+                        loanNumber:
+                          type: string
+                          example: LN-20260801-00042
+                        user:
+                          type: object
+                          properties:
+                            id:
+                              type: string
+                              format: uuid
+                            fullName:
+                              type: string
+                              example: Budi Santoso
+                            monthlyIncome:
+                              type: number
+                              example: 7500000
+                        principalAmount:
+                          type: number
+                          example: 5000000
+                        tenorMonths:
+                          type: integer
+                          example: 6
+                        creditScore:
+                          type: integer
+                          nullable: true
+                          example: 65
+                        status:
+                          type: string
+                          example: PENDING_REVIEW
+                        createdAt:
+                          type: string
+                          format: date-time
+                        documents:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              type:
+                                type: string
+                                enum: [KTP, SELFIE]
+                              presignedUrl:
+                                type: string
+                                format: uri
+                        decisionType:
+                          type: string
+                          nullable: true
+                          enum: [AUTO, MANUAL]
+                  meta:
+                    $ref: '#/components/schemas/PaginationMeta'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT access token 15 menit via Authorization: Bearer {access_token}"
+    webhookSignature:
+      type: apiKey
+      in: header
+      name: X-Signature
+      description: HMAC signature untuk webhook bank (bukan JWT)
+
+  parameters:
+    PageParam:
+      in: query
+      name: page
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+      description: Halaman (pagination)
+      example: 1
+    PerPageParam:
+      in: query
+      name: perPage
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+      description: Jumlah item per halaman (max 100)
+      example: 20
+    SortByParam:
+      in: query
+      name: sortBy
+      required: false
+      schema:
+        type: string
+        default: createdAt
+        example: createdAt
+      description: Field sorting
+    SortOrderParam:
+      in: query
+      name: sortOrder
+      required: false
+      schema:
+        type: string
+        enum: [asc, desc]
+        default: desc
+      description: Arah sorting
+      example: desc
+
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, traceId, timestamp]
+          properties:
+            code:
+              type: string
+              description: SCREAMING_SNAKE_CASE error code
+              example: VALIDATION_ERROR
+            message:
+              type: string
+              example: One or more fields failed validation
+            details:
+              type: array
+              items:
+                type: object
+                properties:
+                  field:
+                    type: string
+                    example: amount
+                  message:
+                    type: string
+                    example: must be greater than 0
+                  value:
+                    nullable: true
+                    example: -1
+            traceId:
+              type: string
+              format: uuid
+              example: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+            timestamp:
+              type: string
+              format: date-time
+              example: "2026-08-22T08:30:00Z"
+
+    PaginationMeta:
+      type: object
+      properties:
+        page:
+          type: integer
+          example: 1
+        perPage:
+          type: integer
+          example: 20
+        totalPages:
+          type: integer
+          example: 5
+        totalItems:
+          type: integer
+          example: 87
+
+    UserBrief:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        fullName:
+          type: string
+          example: Budi Santoso
+        kycStatus:
+          type: string
+          enum: [PENDING, VERIFIED, REJECTED]
+          example: VERIFIED
+
+    MyProfile:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        fullName:
+          type: string
+        email:
+          type: string
+          format: email
+        phoneNumber:
+          type: string
+          description: Masked phone
+          example: "+62 812***7890"
+        kycStatus:
+          type: string
+          enum: [PENDING, VERIFIED, REJECTED]
+        availableLimit:
+          type: number
+          example: 4000000
+        maxLoanAmount:
+          type: number
+          example: 12000000
+        activeLoan:
+          nullable: true
+          type: object
+          properties:
+            loanId:
+              type: string
+              format: uuid
+            outstandingAmount:
+              type: number
+            nextInstallment:
+              nullable: true
+              type: object
+              properties:
+                installmentId:
+                  type: string
+                  format: uuid
+                no:
+                  type: integer
+                dueDate:
+                  type: string
+                  format: date
+                amount:
+                  type: number
+                status:
+                  type: string
+                  enum: [UNPAID, PARTIAL, PAID, OVERDUE]
+        canApplyLoan:
+          type: boolean
+          example: false
+
+    RegistrationRequest:
+      type: object
+      required: [fullName, nik, birthDate, address, occupation, monthlyIncome, email, phoneNumber, password, documents]
+      properties:
+        fullName:
+          type: string
+          maxLength: 150
+          example: Budi Santoso
+        nik:
+          type: string
+          pattern: '^\d{16}$'
+          example: "3201234567890001"
+        birthDate:
+          type: string
+          format: date
+          example: "1995-05-17"
+        address:
+          type: string
+          example: "Jl. Merdeka No. 10, Bandung"
+        occupation:
+          type: string
+          enum: [Karyawan Swasta, Wirausaha, PNS, Lainnya]
+          example: Karyawan Swasta
+        monthlyIncome:
+          type: number
+          minimum: 1
+          example: 7500000
+        email:
+          type: string
+          format: email
+          example: budi@example.com
+        phoneNumber:
+          type: string
+          pattern: '^(\+62\d{8,12}|08\d{8,11})$'
+          example: "+6281234567890"
+        password:
+          type: string
+          format: password
+          minLength: 8
+          example: Str0ng!Pass
+        documents:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            type: object
+            required: [type, storagePath]
+            properties:
+              type:
+                type: string
+                enum: [KTP, SELFIE]
+              storagePath:
+                type: string
+                example: kyc/2026/08/uuid-ktp.jpg
+
+    LoanSummary:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        loanNumber:
+          type: string
+          example: LN-20260801-00042
+        principalAmount:
+          type: number
+        tenorMonths:
+          type: integer
+          enum: [3, 6, 12]
+        status:
+          type: string
+          enum: [PENDING_REVIEW, APPROVED, REJECTED, DISBURSED, ACTIVE, OVERDUE, CLOSED, FAILED_DISBURSEMENT, MACET]
+        outstandingAmount:
+          type: number
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+
+    LoanDetail:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        loanNumber:
+          type: string
+        principalAmount:
+          type: number
+        tenorMonths:
+          type: integer
+        monthlyInterestRate:
+          type: number
+          example: 0.02
+        lateFeeDailyRate:
+          type: number
+          example: 0.005
+        status:
+          type: string
+          enum: [PENDING_REVIEW, APPROVED, REJECTED, DISBURSED, ACTIVE, OVERDUE, CLOSED, FAILED_DISBURSEMENT, MACET]
+        disbursedAt:
+          type: string
+          format: date-time
+          nullable: true
+        outstandingAmount:
+          type: number
+        installments:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+                format: uuid
+              no:
+                type: integer
+              dueDate:
+                type: string
+                format: date
+              principalAmount:
+                type: number
+              interestAmount:
+                type: number
+              feeAmount:
+                type: number
+              totalAmount:
+                type: number
+              paidAmount:
+                type: number
+              status:
+                type: string
+                enum: [UNPAID, PARTIAL, PAID, OVERDUE]
+
+    InstallmentPreview:
+      type: object
+      properties:
+        no:
+          type: integer
+        dueDate:
+          type: string
+          format: date
+        totalAmount:
+          type: number
+
+  responses:
+    ValidationError:
+      description: Validasi gagal
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: VALIDATION_ERROR
+              message: One or more fields failed validation
+              details:
+                - field: amount
+                  message: must be greater than 0
+                  value: -1
+              traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+              timestamp: "2026-08-22T08:30:00Z"
+    UnauthorizedError:
+      description: Tidak terautentikasi
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: AUTH_INVALID_TOKEN
+              message: Token tidak valid atau sudah kadaluarsa
+              traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+              timestamp: "2026-08-22T08:30:00Z"
+    ForbiddenError:
+      description: Role tidak cukup
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: FORBIDDEN_ROLE_INSUFFICIENT
+              message: Akses ditolak — role tidak mencukupi
+              traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+              timestamp: "2026-08-22T08:30:00Z"
+    NotFoundError:
+      description: Resource tidak ditemukan (anti-enumeration => 404 bukan 403 untuk ownership)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: NOT_FOUND
+              message: Resource tidak ditemukan
+              traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+              timestamp: "2026-08-22T08:30:00Z"
+    RateLimitError:
+      description: Rate limit / akun terkunci
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: RATE_LIMIT_ACCOUNT_LOCKED
+              message: Akun dikunci sementara. Coba lagi dalam 15 menit
+              traceId: b7e2f9a1-4c3d-4f5a-8d21-99aa11bb22cc
+              timestamp: "2026-08-22T08:30:00Z"
